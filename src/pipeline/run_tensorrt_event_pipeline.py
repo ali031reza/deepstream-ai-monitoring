@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass, field
 import json
 import os
 import queue
+import signal
 import threading
 import time
 import traceback
@@ -26,6 +27,7 @@ from configs.settings import AppSettings, load_settings
 from src.kafka.message_validator import validate_inference_result
 from src.kafka.topic_manager import KafkaTopicManager
 from src.models.tensorrt_yolo11n_engine import TensorRTYOLO11nEngine
+from src.pipeline.live_source import require_live_stream_uri
 from src.pipeline.throughput import rate
 from src.pipeline.frame_sampler import FrameSampler
 from src.proto.inference_result_pb2 import InferenceResult
@@ -105,6 +107,9 @@ class TensorRTEventPipelineOptions:
     session_id: str
     max_samples: int | None = None
     verification_timeout: float = 90.0
+    live: bool = False
+    source_uri: str | None = None
+    preview_port: int = 8766
 
     def __post_init__(self) -> None:
         if not self.verification_timeout > 0:
@@ -133,6 +138,12 @@ class TensorRTEventPipelineOptions:
             raise ValueError("jpeg_quality must be between 1 and 95")
         if self.max_samples is not None and self.max_samples < 1:
             raise ValueError("max_samples must be positive when supplied")
+        if self.live:
+            object.__setattr__(
+                self, "source_uri", require_live_stream_uri(self.source_uri or "")
+            )
+        if self.preview_port < 1:
+            raise ValueError("preview_port must be positive")
 
 
 @dataclass(slots=True)
@@ -495,6 +506,7 @@ class TensorRTEventWorker:
     results: list[dict[str, Any]] = field(default_factory=list)
     startup_errors: list[str] = field(default_factory=list)
     worker_errors: list[str] = field(default_factory=list)
+    preview: Any = None
     detector: TensorRTYOLO11nEngine | None = field(default=None, init=False)
     active_ms: Counter = field(default_factory=Counter)
     qualifying_frames: int = 0
@@ -695,6 +707,19 @@ class TensorRTEventWorker:
             # Both JPEG objects are durable before Kafka receives
             # the Protobuf result that references them.
             self.publisher.publish(message)
+            if self.preview is not None:
+                try:
+                    self.preview.offer(
+                        inference.frame_rgb,
+                        detections,
+                        frame_sequence=packet.frame_sequence,
+                    )
+                except Exception as exc:
+                    print(
+                        f"[PREVIEW] frame={packet.frame_sequence} "
+                        f"{type(exc).__name__}: {exc}",
+                        flush=True,
+                    )
 
             self.qualifying_frames += int(bool(qualifying))
             self.active_ms.update({
@@ -879,13 +904,21 @@ class KafkaEventVerifier:
 class TensorRTEventPipelineApplication:
     settings: AppSettings
     options: TensorRTEventPipelineOptions
+    _stop_requested: bool = False
+    _live_failure: str | None = None
 
     def run(self) -> dict[str, Any]:
         from pyservicemaker import BufferRetriever, Flow, Pipeline, Probe
         from src.pipeline.frame_metadata_probe import FrameMetadataProbe
         import cupy as cp
 
-        if not self.options.source.is_file():
+        if self.options.live:
+            if not self.options.source_uri:
+                raise RuntimeError(
+                    "Live mode requires an rtsp:// webcam URI. "
+                    "It does not open a video file."
+                )
+        elif not self.options.source.is_file():
             raise FileNotFoundError(f"Source video not found: {self.options.source}")
         if not self.options.engine_path.is_file():
             raise FileNotFoundError(
@@ -925,22 +958,25 @@ class TensorRTEventPipelineApplication:
         topic_status = topic_manager.ensure_topics()
         print(f"[KAFKA] topic ready: {topic_status}", flush=True)
 
-        consumer = Consumer({
-            "bootstrap.servers": self.options.kafka_bootstrap_servers,
-            "group.id": f"tensorrt-event-verifier-{self.options.session_id}",
-            "auto.offset.reset": "latest",
-            "enable.auto.commit": False,
-            "max.poll.interval.ms": 86_400_000,
-        })
-        verifier = KafkaEventVerifier(
-            consumer=consumer,
-            topic=topic,
-            model_id=yolo.model_id,
-            camera_id=self.options.camera_id,
-            session_id=self.options.session_id,
-            camera_config_version=self.options.camera_config_version,
-            frame_store=frame_store,
-        )
+        consumer = None
+        verifier = None
+        if not self.options.live:
+            consumer = Consumer({
+                "bootstrap.servers": self.options.kafka_bootstrap_servers,
+                "group.id": f"tensorrt-event-verifier-{self.options.session_id}",
+                "auto.offset.reset": "latest",
+                "enable.auto.commit": False,
+                "max.poll.interval.ms": 86_400_000,
+            })
+            verifier = KafkaEventVerifier(
+                consumer=consumer,
+                topic=topic,
+                model_id=yolo.model_id,
+                camera_id=self.options.camera_id,
+                session_id=self.options.session_id,
+                camera_config_version=self.options.camera_config_version,
+                frame_store=frame_store,
+            )
 
         publisher = AsyncProtobufKafkaPublisher(
             model_id=yolo.model_id,
@@ -1009,7 +1045,7 @@ class TensorRTEventPipelineApplication:
         print("=" * 76)
         print("DEEPSTREAM + ONE CAMERA + YOLO11N TENSORRT FP16 + EVENT STORAGE + KAFKA")
         print("=" * 76)
-        print(f"Source: {self.options.source}")
+        print(f"Source: {self.options.source_uri if self.options.live else self.options.source}")
         print(
             f"Camera ID: {self.options.camera_id} "
             f"config_version={self.options.camera_config_version} "
@@ -1030,9 +1066,32 @@ class TensorRTEventPipelineApplication:
         print(f"Kafka: {self.options.kafka_bootstrap_servers} / {topic}")
         print("Inference: TensorRT FP16 engine; no PyTorch/Ultralytics/OpenCV in container")
 
+        preview = None
+        self._stop_requested = False
+        self._live_failure = None
         try:
-            verifier.wait_for_assignment()
-            consumer_started = True
+            if verifier is not None:
+                verifier.wait_for_assignment()
+                consumer_started = True
+
+            if self.options.live:
+                from src.dashboard.preview_hub import PreviewHub
+                preview = PreviewHub(
+                    camera_id=self.options.camera_id,
+                    source_session_id=self.options.session_id,
+                    model_id=yolo.model_id,
+                    config_version=self.options.camera_config_version,
+                    detection_threshold=float(self.settings.yolo.confidence),
+                    event_threshold=self.options.event_min_confidence,
+                    detection_class=self.options.detection_class,
+                    port=self.options.preview_port,
+                )
+                preview.start()
+                worker.preview = preview
+                print(
+                    f"[LIVE] preview http://127.0.0.1:{self.options.preview_port}/status",
+                    flush=True,
+                )
 
             publisher.start()
             publisher_started = True
@@ -1049,29 +1108,94 @@ class TensorRTEventPipelineApplication:
 
             print("[READY] DeepStream decoder, TensorRT worker and Kafka publisher are ready",
                   flush=True)
+            batch_kwargs = {
+                "batch_size": 1,
+                "width": self.options.batch_width,
+                "height": self.options.batch_height,
+            }
+            if self.options.live:
+                # nvurisrcbin rejects JPEG. uridecodebin uses jpegdec, then
+                # nvvideoconvert feeds the same batch stage as the file path.
+                batch_kwargs["live_source"] = 1
+                batch_kwargs["batched_push_timeout"] = 40000
+                pipeline = Pipeline("one-camera-tensorrt-event-pipeline")
+                pipeline.add("uridecodebin", "webcam", {"uri": self.options.source_uri})
+                pipeline.add(
+                    "nvvideoconvert", "webcam-convert",
+                    {"gpu-id": self.options.gpu_id, "compute-hw": 1},
+                )
+                pipeline.link(("webcam", "webcam-convert"), ("src_%u", "sink"))
+                decoded = Flow(pipeline, streams=["webcam-convert"])
+            else:
+                decoded = Flow(Pipeline("one-camera-tensorrt-event-pipeline")).capture(
+                    [str(self.options.source)],
+                    gpu_id=self.options.gpu_id,
+                )
             flow = (
-                Flow(Pipeline("one-camera-tensorrt-event-pipeline"))
-                .capture([str(self.options.source)], gpu_id=self.options.gpu_id)
+                decoded
                 # The batch stage creates NvDsBatchMeta/FrameMeta, including
                 # frame_number, batch_id and source PTS used by the 8 FPS sampler.
                 # For this one-camera pipeline, batch_size is intentionally 1.
-                .batch(
-                    batch_size=1,
-                    width=self.options.batch_width,
-                    height=self.options.batch_height,
-                )
+                .batch(**batch_kwargs)
                 .attach(metadata_probe_handle)
                 .retrieve(retriever)
             )
             started = time.perf_counter()
             try:
-                flow()
+                if self.options.live:
+                    def _request_stop(signum, _frame) -> None:
+                        self._stop_requested = True
+                        print(f"[LIVE] signal {signum}; stopping", flush=True)
+                        flow.pipeline.stop()
+
+                    signal.signal(signal.SIGINT, _request_stop)
+                    signal.signal(signal.SIGTERM, _request_stop)
+                    flow.pipeline.start()
+
+                    def _watch_first_frame() -> None:
+                        deadline = time.monotonic() + 20
+                        while time.monotonic() < deadline and not self._stop_requested:
+                            if retriever_core.summary()["frames_seen"] > 0:
+                                return
+                            time.sleep(0.2)
+                        if self._stop_requested or retriever_core.summary()["frames_seen"] > 0:
+                            return
+                        self._live_failure = (
+                            f"No frames arrived from {self.options.source_uri}. "
+                            "Start tools/webcam_capture.py and check its /health endpoint. "
+                            "The camera may be busy or unreachable from Docker. "
+                            "The Paris video is not used instead."
+                        )
+                        print(f"[LIVE] {self._live_failure}", flush=True)
+                        flow.pipeline.stop()
+
+                    threading.Thread(
+                        target=_watch_first_frame, name="live-source-watch", daemon=True
+                    ).start()
+                    # wait() blocks inside GStreamer. Run it off the main thread so
+                    # Ctrl+C and SIGTERM are handled and can stop the pipeline.
+                    waiter = threading.Thread(
+                        target=flow.pipeline.wait, name="pipeline-wait", daemon=False
+                    )
+                    waiter.start()
+                    while waiter.is_alive():
+                        waiter.join(timeout=0.25)
+                else:
+                    flow()
             finally:
                 flow_seconds = time.perf_counter() - started
 
-            if fatal_event.is_set():
+            if fatal_event.is_set() and not (self.options.live and self._stop_requested):
                 raise RuntimeError("A camera retriever or TensorRT worker failed")
 
+        except KeyboardInterrupt:
+            if self.options.live:
+                self._stop_requested = True
+                print("[LIVE] interrupted", flush=True)
+            else:
+                pipeline_error = KeyboardInterrupt("interrupted")
+                fatal_event.set()
+                print("[PIPELINE ERROR] KeyboardInterrupt", flush=True)
         except BaseException as exc:
             pipeline_error = exc
             fatal_event.set()
@@ -1116,9 +1240,12 @@ class TensorRTEventPipelineApplication:
                     kafka_verification["error"] = f"{type(exc).__name__}: {exc}"
                     traceback.print_exc()
                 finally:
-                    consumer.close()
-            else:
+                    if consumer is not None:
+                        consumer.close()
+            elif consumer is not None:
                 consumer.close()
+            if preview is not None:
+                preview.stop()
 
         elapsed_seconds = time.perf_counter() - started
         retriever_summary = retriever_core.summary()
@@ -1149,7 +1276,7 @@ class TensorRTEventPipelineApplication:
             "engine": str(self.options.engine_path),
             "gpu_name": worker.detector.gpu_name if worker.detector else "unknown",
             "gpu_id": self.options.gpu_id,
-            "source_video": str(self.options.source),
+            "source_video": self.options.source_uri if self.options.live else str(self.options.source),
             "camera_id": self.options.camera_id,
             "camera_config_version": self.options.camera_config_version,
             "source_session_id": self.options.session_id,
@@ -1201,8 +1328,9 @@ class TensorRTEventPipelineApplication:
             "received_samples": retriever_summary["frames_sampled"] > 0,
             "samples_completed": retriever_summary["frames_sampled"] == completed,
             "buffers_released": retriever_summary["frames_cloned"] == retriever_summary["frames_released"],
-            "kafka_verified": kafka_verification.get("passed") is True,
         }
+        if not self.options.live:
+            checks["kafka_verified"] = kafka_verification.get("passed") is True
         for counter in ("enqueued", "produce_accepted", "delivered"):
             checks[f"kafka_{counter}"] = publisher_stats.get(counter, 0) == completed
         for counter in ("delivery_failures", "publish_failures", "shutdown_pending", "outstanding_after_produce", "queue_depth"):
@@ -1216,6 +1344,20 @@ class TensorRTEventPipelineApplication:
         print("=" * 76)
         print(json.dumps(summary, indent=2, ensure_ascii=False))
         print("=" * 76)
+        if self.options.live:
+            print("LIVE SESSION STOPPED")
+            print("=" * 76)
+            if self._live_failure and not self._stop_requested:
+                raise RuntimeError(self._live_failure)
+            if worker.startup_errors or (worker.worker_errors and not self._stop_requested):
+                raise RuntimeError(
+                    "Live worker failed: "
+                    + "; ".join(worker.startup_errors + worker.worker_errors)
+                )
+            if publisher_error and not self._stop_requested:
+                raise RuntimeError(publisher_error)
+            return summary
+
         if not failed_checks:
             print("DEEPSTREAM + YOLO11N TENSORRT + EVENT STORAGE + KAFKA TEST PASSED")
         else:
@@ -1313,6 +1455,12 @@ def build_parser(settings: AppSettings, raw: dict[str, Any]) -> argparse.Argumen
         help="Cap inference to the first N sampled frames; DeepStream still decodes to EOS",
     )
     parser.add_argument("--verification-timeout", type=float, default=90.0)
+    parser.add_argument(
+        "--live", action="store_true",
+        help="Read an rtsp:// webcam stream until stopped. Does not open a video file.",
+    )
+    parser.add_argument("--source-uri", default=None)
+    parser.add_argument("--preview-port", type=positive_int, default=8766)
     return parser
 
 
@@ -1350,5 +1498,8 @@ def main(
         session_id=UUID(args.session_id).hex if args.session_id else uuid4().hex,
         max_samples=args.max_samples,
         verification_timeout=args.verification_timeout,
+        live=args.live,
+        source_uri=args.source_uri,
+        preview_port=args.preview_port,
     )
     return TensorRTEventPipelineApplication(settings, options).run()

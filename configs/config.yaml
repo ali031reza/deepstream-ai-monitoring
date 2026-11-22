@@ -82,3 +82,12 @@ tensorrt_pipeline:
   result_root: artifacts/results/yolo11n-person
 database_timeout_seconds: 300
 metrics_directory: artifacts/benchmarks
+webcam:
+  device: "0"
+  bind: 127.0.0.1
+  rtsp_port: 8554
+  health_port: 8555
+  advertise_host: host.docker.internal
+  preview_port: 8766
+  dashboard_port: 8080
+  dashboard_consumer_group: live-webcam-dashboard

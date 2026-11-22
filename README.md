@@ -120,6 +120,51 @@ docker compose run --rm -T dev python3 -u -m src.pipeline.run_tensorrt_end_to_en
 
 `ffprobe` should print `500`. The clip matches `*.mp4` in `.gitignore` and stays untracked. Kafka results must equal sampled frames. PostgreSQL rows must equal qualifying stored events. Each event has one clean JPEG and one boxed JPEG.
 
+## Live webcam dashboard
+
+The container does not see a webcam (`/dev/video0` is absent). A Windows process opens the camera once with DirectShow and serves RTP JPEG over RTSP on `127.0.0.1` only. DeepStream reads `rtsp://host.docker.internal:8554/webcam`. `nvurisrcbin` does not decode JPEG, so the live graph uses `uridecodebin` and `jpegdec`, then the same batch and TensorRT path as a file. If the camera is missing or busy, the capture process exits with an error and the pipeline does not open the Paris video.
+
+The file command above is unchanged. A live session runs until Ctrl+C. It does not wait for end of file before inference starts. Ctrl+C stops the decoder, the in-memory preview, the Kafka publisher drain, and the PostgreSQL writer drain, then the Windows process releases the camera.
+
+If the preview is black while the Windows Camera app shows a picture, desktop capture is being blocked. On this machine that happened while Kaspersky (`avp.exe`) was running: DirectShow opened the camera and produced black frames, and Media Foundation returned no samples. Allow `python.exe` in that security software, then start the capture again. The pipeline does not switch to the Paris video.
+
+Sampled frames still publish one Protobuf result each. A person at or above **0.65** still stores the clean and boxed JPEGs and one `camera_events` row. The preview is a separate JPEG in memory:
+
+- **Green box:** person confidence ≥ 0.65, the same boxes written on the event JPEG.
+- **Amber box:** person confidence ≥ 0.35 and below 0.65. Shown on the preview only.
+- **No box:** the frame is still shown, and Kafka still gets a row with zero detections.
+
+The dashboard uses Kafka group `live-webcam-dashboard`. The PostgreSQL writer keeps its own group and offsets. The page shows the frame sequence on the picture and on each row so the two can be matched. JPEG bytes and credentials stay out of the browser. The preview keeps one frame. The table keeps 100 rows. A slow or closed dashboard does not block inference, Kafka, MinIO, or the writer.
+
+```mermaid
+flowchart LR
+    cam[Windows webcam] --> rtsp[RTSP 127.0.0.1]
+    rtsp --> decode[DeepStream]
+    decode --> trt[[TensorRT FP16]]
+    trt --> preview[Preview :8766]
+    trt --> topic[(Kafka results)]
+    topic --> writer[PostgreSQL writer]
+    topic --> dash[Dashboard :8080]
+    preview --> dash
+    dash --> browser[Browser]
+```
+
+From PowerShell at the project root. List cameras, then start the services, the live pipeline, and the dashboard in separate steps. Stop the pipeline with Ctrl+C in the window running the script. That releases the camera. Closing the browser or stopping the dashboard leaves inference running.
+
+```powershell
+Get-PnpDevice -Class Camera | Select-Object Status, FriendlyName
+python tools\webcam_capture.py --list
+
+docker compose up -d --wait kafka object-store
+docker compose run --rm --no-deps -T dev python3 -m tools.apply_camera_config infra/postgres/cameras_counfig/camera-01.yaml
+
+powershell -ExecutionPolicy Bypass -File tools\run_live_webcam.ps1 -Device 0
+
+docker compose run --rm --no-deps -p 127.0.0.1:8080:8080 dev python3 -u -m src.dashboard.live_dashboard
+```
+
+Open `http://127.0.0.1:8080`. Choose another camera with `-Device 1` or `python tools\webcam_capture.py --device 1`. The capture must already be running before the pipeline; the script above starts it. To change the stream address, edit `webcam` in `configs/config.yaml`.
+
 Join an event back to the revision that applied to its frame:
 
 ```sql
