@@ -134,6 +134,8 @@ Sampled frames still publish one Protobuf result each. A person at or above **0.
 - **Amber box:** person confidence ≥ 0.35 and below 0.65. Shown on the preview only.
 - **No box:** the frame is still shown, and Kafka still gets a row with zero detections.
 
+The throughput table on that page lists each stage. **Now** is the pace over the last few seconds. **Session** is the average since the first decoded frame. Preprocess, TensorRT, event storage, consumer validation, and PostgreSQL use time spent inside the stage. Decode, sampling, Kafka, and end to end use wall clock. End to end is a sample Kafka has acknowledged.
+
 The dashboard uses Kafka group `live-webcam-dashboard`. The PostgreSQL writer keeps its own group and offsets. The page shows the frame sequence on the picture and on each row so the two can be matched. JPEG bytes and credentials stay out of the browser. The preview keeps one frame. The table keeps 100 rows. A slow or closed dashboard does not block inference, Kafka, MinIO, or the writer.
 
 ```mermaid

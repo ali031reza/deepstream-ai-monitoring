@@ -40,6 +40,7 @@ class PreviewHub:
         self._dropped = 0
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
+        self._metrics = None
 
     def offer(
         self,
@@ -71,9 +72,13 @@ class PreviewHub:
         with self._lock:
             return self._jpeg, self._frame_sequence
 
+    def set_metrics(self, provider) -> None:
+        """provider() returns the throughput table. A failure leaves the preview up."""
+        self._metrics = provider
+
     def status(self) -> dict[str, Any]:
         _jpeg, sequence = self.snapshot()
-        return {
+        payload = {
             "camera_id": self.camera_id,
             "source_session_id": self.source_session_id,
             "model_id": self.model_id,
@@ -84,6 +89,13 @@ class PreviewHub:
             "detection_class": self.detection_class,
             "preview_ready": _jpeg is not None,
         }
+        provider = self._metrics
+        if provider is not None:
+            try:
+                payload["throughput"] = provider()
+            except Exception:
+                payload["throughput"] = None
+        return payload
 
     def start(self) -> None:
         hub = self

@@ -23,6 +23,7 @@ class ResultsProcessorApplication:
     config_path: str | Path | None = None
     max_messages: int | None = None
     stats_path: Path | None = None
+    stats_interval_seconds: float = 0.0
     stop_event: threading.Event = field(default_factory=threading.Event, init=False)
 
     def request_shutdown(self, signum: int, _frame: object) -> None:
@@ -66,9 +67,31 @@ class ResultsProcessorApplication:
             shutdown_timeout_seconds=batch["shutdown_timeout_seconds"],
         )
         logging.info("Starting processor topics=%s batch_size=%d", list(config.topic_model_map), batch["batch_size"])
-        stats = service.run(stop_event=self.stop_event, max_messages=self.max_messages)
-        if self.stats_path is not None:
+        stop_stats = threading.Event()
+        stats_thread = None
+        if self.stats_path is not None and self.stats_interval_seconds > 0:
+            def publish() -> None:
+                while not stop_stats.wait(self.stats_interval_seconds):
+                    _write_stats(self.stats_path, service.snapshot())
+
+            stats_thread = threading.Thread(target=publish, name="writer-stats", daemon=True)
+            stats_thread.start()
+        stats = None
+        try:
+            stats = service.run(stop_event=self.stop_event, max_messages=self.max_messages)
+        finally:
+            stop_stats.set()
+            if stats_thread is not None:
+                stats_thread.join(timeout=1)
+        if self.stats_path is not None and stats is not None:
             self.stats_path.write_text(json.dumps({"consumer": stats, "writer": writer.stats()}), encoding="utf-8")
+
+
+def _write_stats(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(payload), encoding="utf-8")
+    temporary.replace(path)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -76,10 +99,15 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--config", default=None, help="YAML config path, relative to the project root")
     parser.add_argument("--max-messages", type=int, default=None)
     parser.add_argument("--stats-path", type=Path)
+    parser.add_argument("--stats-interval", type=float, default=0.0)
     args = parser.parse_args(argv)
     if args.max_messages is not None and args.max_messages <= 0:
         parser.error("--max-messages must be positive")
-    ResultsProcessorApplication(args.config, args.max_messages, args.stats_path).run()
+    if args.stats_interval < 0:
+        parser.error("--stats-interval cannot be negative")
+    ResultsProcessorApplication(
+        args.config, args.max_messages, args.stats_path, args.stats_interval,
+    ).run()
 
 
 if __name__ == "__main__":

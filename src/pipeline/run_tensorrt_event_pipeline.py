@@ -1088,6 +1088,25 @@ class TensorRTEventPipelineApplication:
                 )
                 preview.start()
                 worker.preview = preview
+                from src.pipeline.live_throughput import ThroughputTracker, read_writer_snapshot
+
+                throughput = ThroughputTracker()
+                writer_stats_path = os.environ.get("LIVE_WRITER_STATS")
+
+                def live_metrics() -> dict:
+                    summary = retriever_core.summary()
+                    return throughput.report(
+                        now=time.perf_counter(),
+                        frames_seen=summary["frames_seen"],
+                        frames_sampled=summary["frames_sampled"],
+                        completed=len(worker.results),
+                        events=worker.qualifying_frames,
+                        active_ms=dict(worker.active_ms),
+                        kafka_delivered=int(publisher.stats().get("delivered", 0)),
+                        writer=read_writer_snapshot(writer_stats_path),
+                    )
+
+                preview.set_metrics(live_metrics)
                 print(
                     f"[LIVE] preview http://127.0.0.1:{self.options.preview_port}/status",
                     flush=True,

@@ -56,6 +56,13 @@ class ResultsProcessingService:
             "rebalance_fences": 0,
         }
 
+    def snapshot(self) -> dict:
+        """Copy of the counters a live page can read without waiting on a batch."""
+        return {
+            "consumer": dict(self._metrics),
+            "writer": self.batch_writer.stats(),
+        }
+
     def _prepare_record(self, message):
         record = KafkaRecord.from_message(message).with_assignment_epoch(
             getattr(self.consumer, "rebalance_epoch", None)

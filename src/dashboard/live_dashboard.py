@@ -27,9 +27,12 @@ PAGE = """<!DOCTYPE html>
 <title>Live webcam</title>
 <style>
   body { margin: 0; font: 15px/1.4 sans-serif; background: #111; color: #eee; }
-  header { padding: 12px 16px; background: #1b1b1b; }
+  header, #throughput { padding: 12px 16px; background: #1b1b1b; }
   h1 { margin: 0 0 6px; font-size: 20px; font-weight: 600; }
   p { margin: 4px 0; }
+  #throughput { margin: 12px 12px 0; }
+  #throughput table { max-width: 720px; }
+  .end { font-weight: 600; }
   main { display: grid; grid-template-columns: minmax(280px, 42%) 1fr; gap: 12px; padding: 12px; }
   section { background: #1b1b1b; padding: 12px; min-width: 0; }
   h2 { margin: 0 0 8px; font-size: 16px; }
@@ -50,6 +53,16 @@ PAGE = """<!DOCTYPE html>
   <p id="session">Waiting for the live session.</p>
   <p>Green boxes are people at or above the event threshold (0.65). Those are the boxes stored for a qualifying event. Amber boxes are people at or above the detector threshold (0.35) and below 0.65. They appear on this preview only. Frames with nobody in them stay on screen. Match the frame sequence here with the same number in the Kafka table. The picture and the row can arrive at different times.</p>
 </header>
+<section id="throughput">
+  <h2>Throughput</h2>
+  <p>Now is the pace over the last few seconds. Session is the average since the first decoded frame. Preprocess through PostgreSQL divide work by time spent inside that stage. Decode, sampling, Kafka, and end to end divide by wall clock. End to end counts a sample when Kafka has acknowledged it.</p>
+  <table>
+    <thead>
+      <tr><th>Section</th><th>Now</th><th>Session</th><th>Count</th></tr>
+    </thead>
+    <tbody id="rates"></tbody>
+  </table>
+</section>
 <main>
   <section>
     <h2>Live detection</h2>
@@ -77,6 +90,36 @@ const img = document.getElementById("preview");
 const previewSeq = document.getElementById("preview-seq");
 const sessionLine = document.getElementById("session");
 const body = document.getElementById("rows");
+const rates = document.getElementById("rates");
+function rateText(value, unit) {
+  if (value == null) return "—";
+  return Number(value).toFixed(2) + " " + unit + "/s";
+}
+function paintRates(throughput) {
+  rates.replaceChildren();
+  const sections = throughput && throughput.sections ? throughput.sections : [];
+  if (!sections.length) {
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = 4;
+    td.textContent = "Waiting for the pipeline.";
+    tr.appendChild(td);
+    rates.appendChild(tr);
+    return;
+  }
+  for (const row of sections) {
+    const tr = document.createElement("tr");
+    if (row.name === "End to end") tr.className = "end";
+    for (const value of [
+      row.name, rateText(row.now, row.unit), rateText(row.session, row.unit), row.count
+    ]) {
+      const td = document.createElement("td");
+      td.textContent = value == null ? "" : String(value);
+      tr.appendChild(td);
+    }
+    rates.appendChild(tr);
+  }
+}
 function paint(row) {
   const tr = document.createElement("tr");
   const cells = [
@@ -107,6 +150,7 @@ async function refreshStatus() {
     sessionLine.textContent = status.camera_id + "  session " + status.source_session_id
       + "  model " + status.model_id + "  config " + status.config_version;
     previewSeq.textContent = status.frame_sequence == null ? "frame —" : "frame " + status.frame_sequence;
+    paintRates(status.throughput);
   } catch (err) {}
 }
 async function refreshPreview() {
@@ -181,6 +225,7 @@ class SessionWatch:
         self.frame_sequence: int | None = None
         self.detection_threshold = 0.35
         self.event_threshold = 0.65
+        self.throughput: dict[str, Any] | None = None
         self._lock = threading.Lock()
         self._jpeg: bytes | None = None
         self._changed = False
@@ -203,6 +248,8 @@ class SessionWatch:
             self.frame_sequence = None if sequence is None else int(sequence)
             self.detection_threshold = float(payload.get("detection_threshold") or 0.35)
             self.event_threshold = float(payload.get("event_threshold") or 0.65)
+            throughput = payload.get("throughput")
+            self.throughput = throughput if isinstance(throughput, dict) else None
             if changed:
                 self._changed = True
         try:
@@ -231,6 +278,7 @@ class SessionWatch:
                 "frame_sequence": self.frame_sequence,
                 "detection_threshold": self.detection_threshold,
                 "event_threshold": self.event_threshold,
+                "throughput": self.throughput,
             }
 
     def jpeg(self) -> bytes | None:

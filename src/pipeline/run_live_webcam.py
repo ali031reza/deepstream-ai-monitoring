@@ -98,13 +98,20 @@ def main(argv: list[str] | None = None) -> None:
         flush=True,
     )
 
+    writer_stats = settings.paths.root / "artifacts" / "live" / f"writer_{session_id}.json"
+    os.environ["LIVE_WRITER_STATS"] = str(writer_stats)
     environment = os.environ.copy()
     environment["APP_CONFIG_PATH"] = str(config_path)
     environment["KAFKA_BOOTSTRAP_SERVERS"] = settings.kafka.bootstrap_servers
     environment["RESULTS_CONSUMER_GROUP_ID"] = writer_group
     environment["KAFKA_AUTO_OFFSET_RESET"] = "latest"
     processor = subprocess.Popen(
-        [sys.executable, "-m", "src.results.run_results_processor", "--config", str(config_path)],
+        [
+            sys.executable, "-m", "src.results.run_results_processor",
+            "--config", str(config_path),
+            "--stats-path", str(writer_stats),
+            "--stats-interval", "1",
+        ],
         env=environment,
         cwd=str(settings.paths.root),
         start_new_session=True,
