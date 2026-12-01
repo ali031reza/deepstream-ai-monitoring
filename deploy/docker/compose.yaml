@@ -1,0 +1,217 @@
+name: ai-monitoring-dev
+
+services:
+
+  # ----------------------------------------------------------
+  # DeepStream worker - GPU 0
+  # ----------------------------------------------------------
+
+  deepstream-worker:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/deepstream/Dockerfile
+
+    image: ai-monitoring/deepstream-worker:dev
+    container_name: ai-monitoring-deepstream-worker-0
+
+    gpus: all
+
+    environment:
+      NVIDIA_VISIBLE_DEVICES: "${GPU_DEVICE_ID:-0}"
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility,video
+      TRITON_GRPC_URL: triton:8001
+
+    working_dir: /workspace
+
+    volumes:
+      - ../..:/workspace
+
+    depends_on:
+      triton:
+        condition: service_healthy
+
+    restart: unless-stopped
+
+    command: ["sleep", "infinity"]
+
+  # ----------------------------------------------------------
+  # Local Triton Inference Server - GPU 0
+  # ----------------------------------------------------------
+
+  triton:
+    image: ${TRITON_SERVER_IMAGE:?Set TRITON_SERVER_IMAGE in .env.docker}
+
+    container_name: ai-monitoring-triton-0
+
+    command:
+      - tritonserver
+      - --model-repository=/models
+      - --http-port=8000
+      - --grpc-port=8001
+      - --metrics-port=8002
+
+    gpus: all
+
+    environment:
+      NVIDIA_VISIBLE_DEVICES: "${GPU_DEVICE_ID:-0}"
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+
+    shm_size: 1gb
+
+    volumes:
+      - ../../model_repository:/models:ro
+
+    ports:
+      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:8001:8001"
+      - "127.0.0.1:8002:8002"
+
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/v2/health/ready', timeout=2)"
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 30s
+
+    restart: unless-stopped
+
+  # ----------------------------------------------------------
+  # Kafka - single broker KRaft development configuration
+  # ----------------------------------------------------------
+
+  kafka:
+    image: ${KAFKA_IMAGE:-apache/kafka:4.4.0}
+
+    container_name: ai-monitoring-kafka
+    hostname: kafka
+
+    restart: unless-stopped
+
+    ports:
+      - "127.0.0.1:29092:29092"
+
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+
+      KAFKA_LISTENERS: INTERNAL://:9092,CONTROLLER://:9093,EXTERNAL://:29092
+
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://localhost:29092
+
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT
+
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+
+      CLUSTER_ID: 4L6g3nShT-eMCtK--X86sw
+
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+
+      KAFKA_NUM_PARTITIONS: 3
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+
+      KAFKA_LOG_DIRS: /tmp/kafka-data
+
+    volumes:
+      - kafka_data:/tmp/kafka-data
+
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1 || exit 1
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 20s
+
+  # ----------------------------------------------------------
+  # PostgreSQL
+  # ----------------------------------------------------------
+
+  postgres:
+    image: ${POSTGRES_IMAGE:-postgres:17}
+
+    container_name: ai-monitoring-postgres
+
+    restart: unless-stopped
+
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-ai_monitoring}
+      POSTGRES_USER: ${POSTGRES_USER:-ai_app}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+
+    ports:
+      - "127.0.0.1:5432:5432"
+
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # ----------------------------------------------------------
+  # MinIO object storage
+  # ----------------------------------------------------------
+
+  minio:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/minio/Dockerfile
+
+    image: ai-monitoring/minio:dev
+
+    container_name: ai-monitoring-minio
+
+    command:
+      - server
+      - /data
+      - --console-address
+      - ":9001"
+
+    restart: unless-stopped
+
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-camera-store}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD}
+
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+
+    volumes:
+      - minio_data:/data
+
+    healthcheck:
+      test:
+        - CMD
+        - curl
+        - -fsS
+        - http://127.0.0.1:9000/minio/health/ready
+      interval: 10s
+      timeout: 5s
+      retries: 15
+
+# ============================================================
+# Persistent volumes
+# ============================================================
+
+volumes:
+  kafka_data:
+  postgres_data:
+  minio_data:
