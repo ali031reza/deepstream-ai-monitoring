@@ -20,6 +20,8 @@ services:
       NVIDIA_VISIBLE_DEVICES: "${GPU_DEVICE_ID:-0}"
       NVIDIA_DRIVER_CAPABILITIES: compute,utility,video
       TRITON_GRPC_URL: triton:8001
+      EVENT_SPOOL_DIR: /workspace/var/event-spool
+      EVENT_SPOOL_MAX_BYTES: ${EVENT_SPOOL_MAX_BYTES:-10737418240}
 
     working_dir: /workspace
 
@@ -206,6 +208,81 @@ services:
       interval: 10s
       timeout: 5s
       retries: 15
+
+
+  # ----------------------------------------------------------
+  # Event image uploader: durable spool -> MinIO -> SQL outbox
+  # ----------------------------------------------------------
+
+  event-uploader:
+    image: ai-monitoring/deepstream-worker:dev
+    container_name: ai-monitoring-event-uploader
+    working_dir: /workspace
+    restart: unless-stopped
+
+    environment:
+      OBJECT_STORE_ENDPOINT: http://minio:9000
+      OBJECT_STORE_ACCESS_KEY: ${MINIO_ROOT_USER:-camera-store}
+      OBJECT_STORE_PASSWORD: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD}
+      OBJECT_STORE_BUCKET: ai-monitoring
+      OBJECT_STORE_PREFIX: camera_01
+      OBJECT_STORE_MAX_BYTES: ${OBJECT_STORE_MAX_BYTES:-5000000000}
+      EVENT_JPEG_QUALITY: ${EVENT_JPEG_QUALITY:-88}
+      EVENT_SPOOL_DIR: /workspace/var/event-spool
+      EVENT_UPLOAD_POLL_SECONDS: ${EVENT_UPLOAD_POLL_SECONDS:-0.5}
+      EVENT_RETENTION_INTERVAL_SECONDS: ${EVENT_RETENTION_INTERVAL_SECONDS:-30}
+
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-ai_monitoring}
+      POSTGRES_USER: ${POSTGRES_USER:-ai_app}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+
+    volumes:
+      - ../../src:/workspace/src:ro
+      - ../../var/event-spool:/workspace/var/event-spool
+
+    depends_on:
+      minio:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+
+    command: ["python3", "-m", "src.storage.event_upload_worker"]
+
+  # ----------------------------------------------------------
+  # Event outbox publisher: PostgreSQL -> Kafka
+  # ----------------------------------------------------------
+
+  event-outbox-publisher:
+    image: ai-monitoring/deepstream-worker:dev
+    container_name: ai-monitoring-event-outbox-publisher
+    working_dir: /workspace
+    restart: unless-stopped
+
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      OUTBOX_PUBLISH_BATCH_SIZE: ${OUTBOX_PUBLISH_BATCH_SIZE:-100}
+      OUTBOX_PUBLISH_POLL_SECONDS: ${OUTBOX_PUBLISH_POLL_SECONDS:-0.5}
+      OUTBOX_PUBLISH_LEASE_SECONDS: ${OUTBOX_PUBLISH_LEASE_SECONDS:-120}
+      OUTBOX_PUBLISH_FLUSH_TIMEOUT_SECONDS: ${OUTBOX_PUBLISH_FLUSH_TIMEOUT_SECONDS:-30}
+
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-ai_monitoring}
+      POSTGRES_USER: ${POSTGRES_USER:-ai_app}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+
+    volumes:
+      - ../../src:/workspace/src:ro
+
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+
+    command: ["python3", "-m", "src.kafka.event_outbox_publisher"]
 
 # ============================================================
 # Persistent volumes

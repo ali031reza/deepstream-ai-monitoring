@@ -1,1 +1,47 @@
-﻿// TODO: define worker control and acknowledgement messages.
+syntax = "proto3";
+
+package ai.monitoring.worker.v1;
+
+import "camera_config.proto";
+import "google/protobuf/timestamp.proto";
+
+// =========================================================
+// Worker Control gRPC Service
+// =========================================================
+
+service WorkerControl {
+    rpc ApplyCameraConfig(ApplyCameraConfigRequest)
+        returns (ApplyCameraConfigResponse);
+}
+
+// =========================================================
+// Configuration Request
+// =========================================================
+
+message ApplyCameraConfigRequest {
+
+    string command_id = 1;
+
+    ai.monitoring.camera.v1.CameraConfig config = 2;
+
+    google.protobuf.Timestamp lease_expires_at = 3;
+}
+
+// =========================================================
+// Configuration Acknowledgement
+// =========================================================
+
+message ApplyCameraConfigResponse {
+
+    string command_id = 1;
+
+    string camera_id = 2;
+
+    uint64 applied_config_version = 3;
+
+    uint64 assignment_epoch = 4;
+
+    bool success = 5;
+
+    string error_message = 6;
+}

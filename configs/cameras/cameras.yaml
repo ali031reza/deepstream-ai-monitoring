@@ -1,0 +1,32 @@
+schema_version: 1
+
+cameras:
+  - camera_id: camera_01
+
+    name: Laptop Webcam
+    zone_id: test_zone
+    camera_enabled: true
+
+    rtsp_secret_ref: env:CAMERA_01_RTSP_URL
+
+    source:
+      codec: h264
+      width: 1280
+      height: 720
+      source_fps: 30
+
+    inference:
+      target_fps: 8
+      mode: full_frame
+
+      available_models:
+        - model_1
+
+      enabled_models:
+        - model_1
+
+    assignment:
+      worker_id: server-1-gpu-0
+      assignment_epoch: 1
+
+    config_version: 1

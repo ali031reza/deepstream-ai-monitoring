@@ -1,1 +1,56 @@
-﻿// TODO: define CameraConfig and configuration update messages.
+syntax = "proto3";
+
+package ai.monitoring.camera.v1;
+
+// =========================================================
+// Camera configuration
+// =========================================================
+
+message CameraConfig {
+    string camera_id = 1;
+    string name = 2;
+    string zone_id = 3;
+
+    bool camera_enabled = 4;
+
+    string rtsp_secret_ref = 5;
+
+    CameraSource source = 6;
+    InferenceSettings inference = 7;
+
+    repeated string available_model_ids = 8;
+    repeated string enabled_model_ids = 9;
+
+    CameraAssignment assignment = 10;
+
+    uint64 config_version = 11;
+}
+
+// =========================================================
+// Camera video source
+// =========================================================
+
+message CameraSource {
+    string codec = 1;
+    uint32 width = 2;
+    uint32 height = 3;
+    double source_fps = 4;
+}
+
+// =========================================================
+// Inference configuration
+// =========================================================
+
+message InferenceSettings {
+    double target_fps = 1;
+    string mode = 2;
+}
+
+// =========================================================
+// GPU worker assignment
+// =========================================================
+
+message CameraAssignment {
+    string worker_id = 1;
+    uint64 assignment_epoch = 2;
+}
